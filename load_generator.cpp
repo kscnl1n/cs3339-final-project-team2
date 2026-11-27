@@ -57,6 +57,9 @@
 #include <stdexcept>
 #include <string>
 #include <sys/epoll.h>
+#include <sys/syscall.h>
+#include <poll.h>
+#include <numeric>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -160,7 +163,9 @@ static Config parse_args(int argc, char **argv) {
         else throw std::runtime_error("Unknown argument: " + key);
     }
     if (!explicit_control_port) c.control_port = c.port + 1;
-    if (c.players < 1 || c.players > 65535 || c.rate <= 0 || c.rate > 10000 ||
+    if (!std::isfinite(c.rate) || !std::isfinite(c.duration) ||
+        !std::isfinite(c.warmup) || !std::isfinite(c.drain) || !std::isfinite(c.stop_wait) ||
+        c.players < 1 || c.players > 65535 || c.rate <= 0 || c.rate > 10000 ||
         c.duration <= 0 || c.warmup < 0 || c.drain < 0 || c.stop_wait < 0 || c.max_inflight < 1 ||
         c.port < 1 || c.port > 65535 || c.control_port < 1 || c.control_port > 65535 ||
         c.workers < 1 || c.token.empty()) throw std::runtime_error("Invalid options");
@@ -187,7 +192,7 @@ struct Client {
     int fd = -1;
     uint32_t id = 0, next_seq = 1;
     bool connected = false, failed = false, write_enabled = false;
-    bool partial = false;
+    bool partial = false, pending_measured = false;
     std::array<uint8_t, FRAME_SIZE> pending_frame{};
     size_t pending_sent = 0;
     uint32_t pending_seq = 0;
@@ -233,11 +238,16 @@ public:
                   << "s measure=" << cfg_.duration << "s, rate=" << cfg_.rate << " Hz\n";
 
         // runs the warmup before opening the measured benchmark window
-        if (cfg_.warmup > 0) run_phase(cfg_.warmup, false);
+        if (cfg_.warmup > 0) {
+            run_phase(cfg_.warmup, false);
+            // Finish warm-up work before START so it cannot enter server statistics.
+            const auto deadline = ns_now() + static_cast<int64_t>(cfg_.stop_wait * 1e9);
+            while (has_pending(false) && ns_now() < deadline) process_events(10);
+            if (has_pending(false) || socket_failures_ || protocol_errors_)
+                throw std::runtime_error("Warm-up did not drain cleanly; reduce the load or increase --stop-wait");
+        }
         control_start();
-        measurement_start_ns_ = ns_now();
         run_phase(cfg_.duration, true);
-        measurement_stop_ns_ = ns_now();
 
         // stops the timed trial then continues collecting any responses still arriving
         send_control("STOP " + cfg_.token + "\n");
@@ -245,9 +255,13 @@ public:
 
         // keeps servicing the sockets while waiting for the server to finish its report
         const int64_t stop_wait_deadline = ns_now() + static_cast<int64_t>(cfg_.stop_wait * 1e9);
-        while (!control_done_ && ns_now() < stop_wait_deadline) process_events(50);
+        while ((!control_done_ || has_pending(true)) && !control_failed_ &&
+               ns_now() < stop_wait_deadline) process_events(10);
         if (!control_done_) std::cerr << "WARNING: timed out waiting for server's DONE.\n";
         save_results();
+        if (!control_done_ || control_failed_ || socket_failures_ || protocol_errors_ ||
+            has_pending(true))
+            throw std::runtime_error("Benchmark incomplete or invalid; inspect CSV and diagnostics");
     }
 
 private:
@@ -261,12 +275,14 @@ private:
     std::vector<Client> clients_;
     std::unordered_map<int, size_t> fd_to_index_;
     std::string control_in_;
-    bool control_done_ = false;
+    bool control_done_ = false, control_failed_ = false, stop_ack_ = false;
     int64_t measurement_start_ns_ = 0, measurement_stop_ns_ = 0;
 
     // tracks how many updates were scheduled sent accepted or rejected during measurement
     uint64_t offered_ = 0, sent_ = 0, ack_ok_ = 0, ack_rejected_ = 0;
     uint64_t rate_limited_ = 0, protocol_errors_ = 0, socket_failures_ = 0;
+    uint64_t missed_schedule_ = 0, failed_attempts_ = 0, late_sends_ = 0;
+    uint64_t ack_ok_in_window_ = 0, abandoned_partial_ = 0;
 
     // stores successful request round trip times for the final latency statistics
     std::vector<double> latencies_ms_;
@@ -342,8 +358,14 @@ private:
         while (sent < line.size()) {
             ssize_t n = send(controlfd_, line.data()+sent, line.size()-sent, MSG_NOSIGNAL);
             if (n > 0) sent += static_cast<size_t>(n);
-            else if (errno == EINTR) continue;
-            else throw std::runtime_error("control send failed");
+            else if (n < 0 && errno == EINTR) continue;
+            else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                pollfd p{controlfd_, POLLOUT, 0};
+                int rc;
+                do { rc = poll(&p, 1, 1000); } while (rc < 0 && errno == EINTR);
+                if (rc <= 0 || !(p.revents & POLLOUT))
+                    throw std::runtime_error("control send timed out");
+            } else throw std::runtime_error("control send failed");
         }
     }
 
@@ -354,6 +376,7 @@ private:
         char ch;
         while (line.size() < 128) {
             ssize_t n = recv(controlfd_, &ch, 1, 0);
+            if (n < 0 && errno == EINTR) continue;
             if (n <= 0) throw std::runtime_error("START: no control reply");
             if (ch == '\n') break;
             line += ch;
@@ -367,6 +390,11 @@ private:
     void close_client(Client &c) {
         if (c.failed) return;
         c.failed = true; ++socket_failures_;
+        if (c.connected) { c.connected = false; --connected_; }
+        if (c.partial && c.pending_measured) ++abandoned_partial_;
+        c.partial = false;
+        // Retain measured outstanding requests so the CSV counts them as unanswered.
+        std::cerr << "Player " << c.id << " connection failed\n";
         if (c.fd >= 0) {
             epoll_ctl(epfd_, EPOLL_CTL_DEL, c.fd, nullptr);
             fd_to_index_.erase(c.fd);
@@ -374,28 +402,84 @@ private:
         }
     }
 
+    // Original starter description (now implemented):
     // placeholder for sending the remaining bytes of a player request and recording when it finishes
+    // implementation for sending the remaining bytes of a player request and recording when it finishes
     void try_flush(Client &c) {
-        (void)c;
-        throw std::logic_error("TODO 1: implement Generator::try_flush");
+        if (c.failed || !c.connected || !c.partial) return;
+        while (c.pending_sent < FRAME_SIZE) {
+            const ssize_t n = send(c.fd, c.pending_frame.data() + c.pending_sent,
+                                   FRAME_SIZE - c.pending_sent, MSG_NOSIGNAL);
+            if (n > 0) c.pending_sent += static_cast<size_t>(n);
+            else if (n < 0 && errno == EINTR) continue;
+            else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                update_interest(c);
+                return;
+            } else { close_client(c); return; }
+        }
+        const int64_t sent_ns = ns_now();
+        c.outstanding.emplace(c.pending_seq, Pending{c.pending_seq, sent_ns, c.pending_measured});
+        if (c.pending_measured) {
+            ++sent_;
+            if (sent_ns >= measurement_stop_ns_) ++late_sends_;
+        }
+        c.partial = false;
+        c.pending_sent = 0;
+        update_interest(c);
     }
 
+    // Original starter description (now implemented):
     // placeholder for scheduling a new player update while respecting the outstanding request limit
+    // implementation for scheduling a new player update while respecting the outstanding request limit
     void schedule_send(Client &c, bool measured) {
         // counts every scheduled measured attempt even when it cannot be sent
         if (measured) ++offered_;
 
-        (void)c;
-        throw std::logic_error("TODO 2: implement Generator::schedule_send");
+        if (c.failed || !c.connected) {
+            if (measured) ++failed_attempts_;
+            return;
+        }
+        if (c.partial || c.outstanding.size() >= static_cast<size_t>(cfg_.max_inflight)) {
+            if (measured) ++rate_limited_;
+            return;
+        }
+        c.pending_seq = c.next_seq++;
+        c.pending_frame = encode(c.id, c.pending_seq);
+        c.pending_sent = 0;
+        c.pending_measured = measured;
+        c.partial = true;
+        try_flush(c);
     }
 
+    // Original starter description (now implemented):
     // placeholder for receiving and assembling complete acknowledgements from a player socket
+    // implementation for receiving and assembling complete acknowledgements from a player socket
     void read_client(Client &c) {
-        (void)c;
-        throw std::logic_error("TODO 3: implement Generator::read_client");
+        uint8_t buf[4096];
+        while (!c.failed) {
+            const ssize_t n = recv(c.fd, buf, sizeof(buf), 0);
+            if (n > 0) {
+                size_t pos = 0;
+                while (pos < static_cast<size_t>(n)) {
+                    const size_t take = std::min(FRAME_SIZE - c.in_used,
+                                                 static_cast<size_t>(n) - pos);
+                    std::memcpy(c.in.data() + c.in_used, buf + pos, take);
+                    c.in_used += take; pos += take;
+                    if (c.in_used == FRAME_SIZE) {
+                        record_ack(c, c.in.data());
+                        c.in_used = 0;
+                    }
+                }
+            } else if (n == 0) { close_client(c); return; }
+            else if (errno == EINTR) continue;
+            else if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+            else { close_client(c); return; }
+        }
     }
 
+    // Original starter description (now implemented):
     // placeholder for checking an acknowledgement and recording the outcome and response time
+    // implementation for checking an acknowledgement and recording the outcome and response time
     void record_ack(Client &c, const uint8_t *data) {
         // decodes the reply fields and looks for the matching outstanding player update
         const uint32_t id = get_u32(data);
@@ -403,35 +487,99 @@ private:
         const uint32_t status = get_u32(data + 8);
         const auto it = c.outstanding.find(seq);
 
-        (void)id; (void)status; (void)it;
-        throw std::logic_error("TODO 4: implement Generator::record_ack");
+        if (id != c.id || it == c.outstanding.end() || status > 1 || get_u32(data + 12) != 0) {
+            ++protocol_errors_;
+            return;
+        }
+        const Pending pending = it->second;
+        c.outstanding.erase(it);
+        if (!pending.measured) return;
+        if (status == 1) { ++ack_rejected_; return; }
+        ++ack_ok_;
+        const int64_t now = ns_now();
+        if (now < measurement_stop_ns_) ++ack_ok_in_window_;
+        latencies_ms_.push_back((now - pending.sent_ns) / 1e6);
     }
 
+    // Original starter description (now implemented):
     // placeholder for reading server control replies and detecting when the benchmark is complete
+    // implementation for reading server control replies and detecting when the benchmark is complete
     void read_control() {
-        throw std::logic_error("TODO 5: implement Generator::read_control");
+        char buf[512];
+        while (true) {
+            const ssize_t n = recv(controlfd_, buf, sizeof(buf), 0);
+            if (n > 0) {
+                control_in_.append(buf, static_cast<size_t>(n));
+                size_t pos;
+                while ((pos = control_in_.find('\n')) != std::string::npos) {
+                    const std::string line = control_in_.substr(0, pos);
+                    control_in_.erase(0, pos + 1);
+                    if (line == "OK STOP") stop_ack_ = true;
+                    else if (line == "DONE" && stop_ack_) control_done_ = true;
+                    else { std::cerr << "Unexpected control reply: " << line << '\n'; control_failed_ = true; }
+                }
+                if (control_in_.size() > 4096) { control_failed_ = true; break; }
+            } else if (n < 0 && errno == EINTR) continue;
+            else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+            else break;
+        }
+        if (!control_done_) control_failed_ = true;
+        epoll_ctl(epfd_, EPOLL_CTL_DEL, controlfd_, nullptr);
+        close(controlfd_); controlfd_ = -1;
     }
 
+    // Original starter description (now implemented):
     // placeholder for handling connection activity incoming replies and pending sends through the event loop
-    void process_events(int timeout_ms) {
+    // implementation for handling connection activity incoming replies and pending sends through the event loop
+    void process_events(int timeout_ms, int64_t precise_ns = -1) {
         // waits for the operating system to report activity on monitored sockets
         std::array<epoll_event, MAX_EVENTS> events{};
-        const int n = epoll_wait(epfd_, events.data(), MAX_EVENTS, timeout_ms);
+        int n;
+#ifdef SYS_epoll_pwait2
+        if (precise_ns >= 0) {
+            timespec ts{static_cast<time_t>(precise_ns / 1000000000LL),
+                        static_cast<long>(precise_ns % 1000000000LL)};
+            n = static_cast<int>(syscall(SYS_epoll_pwait2, epfd_, events.data(), MAX_EVENTS,
+                                         &ts, nullptr, 0));
+            if (n < 0 && errno == ENOSYS)
+                n = epoll_wait(epfd_, events.data(), MAX_EVENTS, timeout_ms);
+        } else
+#endif
+        { (void)precise_ns; n = epoll_wait(epfd_, events.data(), MAX_EVENTS, timeout_ms); }
         if (n < 0) {
             if (errno == EINTR) return;
             throw std::runtime_error("epoll_wait failed");
         }
 
-        (void)events; (void)n;
-        throw std::logic_error("TODO 6: implement Generator::process_events");
+        for (int i = 0; i < n; ++i) {
+            const int fd = events[i].data.fd;
+            const uint32_t e = events[i].events;
+            if (fd == controlfd_) { read_control(); continue; }
+            const auto it = fd_to_index_.find(fd);
+            if (it == fd_to_index_.end()) continue;
+            Client &c = clients_[it->second];
+            if (!c.connected) {
+                int error = 0; socklen_t len = sizeof(error);
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) != 0 || error != 0) {
+                    close_client(c); continue;
+                }
+                c.connected = true; ++connected_;
+                update_interest(c);
+            }
+            if (e & EPOLLIN) read_client(c);
+            if (!c.failed && (e & EPOLLOUT)) try_flush(c);
+            if (!c.failed && (e & (EPOLLERR | EPOLLHUP | EPOLLRDHUP))) close_client(c);
+        }
     }
 
+    // Original starter description (now implemented):
     // placeholder for sending player updates at a steady rate during warmup or measurement
+    // implementation for sending player updates at a steady rate during warmup or measurement
     void run_phase(double seconds, bool measured) {
         // sets the phase duration and time between planned updates for each player
         const int64_t start = ns_now();
         const int64_t end = start + static_cast<int64_t>(seconds * 1e9);
-        const int64_t period = std::max<int64_t>(1, static_cast<int64_t>(1e9 / cfg_.rate));
+        const int64_t period = std::max<int64_t>(1, static_cast<int64_t>(std::ceil(1e9 / cfg_.rate)));
         std::priority_queue<Due, std::vector<Due>, std::greater<Due>> due;
 
         // spreads the first update times across the interval rather than sending everyone at once
@@ -441,8 +589,34 @@ private:
             due.push(Due{start + offset, i});
         }
 
-        (void)end; (void)measured;
-        throw std::logic_error("TODO 7: implement Generator::run_phase");
+        if (measured) { measurement_start_ns_ = start; measurement_stop_ns_ = end; }
+        while (true) {
+            const int64_t now = ns_now();
+            if (now >= end) break;
+            // Limit each send batch so incoming ACKs are serviced even under overload.
+            size_t batch = 0;
+            while (!due.empty() && due.top().ns <= now && batch++ < 256 && ns_now() < end) {
+                Due d = due.top(); due.pop();
+                // Skip expired slots rather than sending a catch-up burst.
+                const int64_t skipped = (now - d.ns) / period;
+                if (measured) { offered_ += skipped; missed_schedule_ += skipped; }
+                d.ns += skipped * period;
+                schedule_send(clients_[d.index], measured);
+                d.ns += period;
+                due.push(d);
+            }
+            const int64_t remaining = std::max<int64_t>(0, std::min(end, due.top().ns) - ns_now());
+            const int64_t wait = std::min<int64_t>(remaining, 10000000);
+            process_events(static_cast<int>(wait / 1000000), wait);
+        }
+        // Count every scheduled slot before the deadline, including generator overload.
+        if (measured) while (!due.empty()) {
+            const Due d = due.top(); due.pop();
+            if (d.ns < end) {
+                const uint64_t missed = 1 + (end - 1 - d.ns) / period;
+                offered_ += missed; missed_schedule_ += missed;
+            }
+        }
     }
 
     // counts measured player requests that have not received an acknowledgement yet
@@ -453,12 +627,24 @@ private:
         return n;
     }
 
+    // Check both partially written frames and outstanding acknowledgements.
+    bool has_pending(bool measured) const {
+        for (const Client &c : clients_) {
+            if (c.failed) continue;
+            if (c.partial && c.pending_measured == measured) return true;
+            for (const auto &kv : c.outstanding)
+                if (kv.second.measured == measured) return true;
+        }
+        return false;
+    }
+
+    // Original starter description (now implemented):
     // placeholder for collecting late acknowledgements after the timed measurement ends
+    // implementation for collecting late acknowledgements after the timed measurement ends
     void drain_responses(double seconds) {
         const int64_t deadline = ns_now() + static_cast<int64_t>(seconds * 1e9);
 
-        (void)deadline;
-        throw std::logic_error("TODO 8: implement Generator::drain_responses");
+        while (has_pending(true) && ns_now() < deadline) process_events(10);
     }
 
     // finds a requested response time percentile from the sorted latency samples
@@ -468,7 +654,9 @@ private:
         return sorted[std::min(i, sorted.size()-1)];
     }
 
+    // Original starter description (now implemented):
     // placeholder for calculating benchmark statistics and writing the results to a csv file
+    // implementation for calculating benchmark statistics and writing the results to a csv file
     void save_results() {
         // sorts measured response times before calculating summary statistics
         std::sort(latencies_ms_.begin(), latencies_ms_.end());
@@ -476,8 +664,35 @@ private:
             static_cast<double>(measurement_stop_ns_ - measurement_start_ns_) / 1e9;
         const uint64_t unanswered = outstanding_count();
 
-        (void)seconds; (void)unanswered;
-        throw std::logic_error("TODO 9: implement Generator::save_results");
+        const double mean = latencies_ms_.empty() ? 0.0 :
+            std::accumulate(latencies_ms_.begin(), latencies_ms_.end(), 0.0) / latencies_ms_.size();
+        uint64_t partial = abandoned_partial_;
+        for (const auto &c : clients_) if (c.partial && c.pending_measured) ++partial;
+        std::ofstream file(cfg_.csv);
+        if (!file) throw std::runtime_error("Cannot open CSV: " + cfg_.csv);
+        file << "workers,players,connected,rate_hz,window_s,offered,sent,ack_ok,ack_rejected,"
+             << "unanswered,rate_limited,protocol_errors,socket_failures,offered_msg_s,sent_msg_s,"
+             << "throughput_msg_s,avg_latency_ms,p50_latency_ms,p95_latency_ms,p99_latency_ms,"
+             << "missed_schedule,failed_attempts,partial_unsent,late_sends,ack_ok_in_window,"
+             << "in_window_ack_msg_s,control_done,latency_samples,control_failed\n";
+        file << std::fixed << std::setprecision(6)
+             << cfg_.workers << ',' << cfg_.players << ',' << connected_ << ',' << cfg_.rate << ','
+             << seconds << ',' << offered_ << ',' << sent_ << ',' << ack_ok_ << ',' << ack_rejected_
+             << ',' << unanswered << ',' << rate_limited_ << ',' << protocol_errors_ << ',' << socket_failures_
+             << ',' << offered_/seconds << ',' << sent_/seconds << ',' << ack_ok_/seconds << ',';
+        if (latencies_ms_.empty()) file << ",,,";
+        else file << mean << ',' << percentile(latencies_ms_, .50) << ','
+                  << percentile(latencies_ms_, .95) << ',' << percentile(latencies_ms_, .99);
+        file << ',' << missed_schedule_ << ',' << failed_attempts_ << ',' << partial << ',' << late_sends_
+             << ',' << ack_ok_in_window_ << ',' << ack_ok_in_window_/seconds << ',' << control_done_
+             << ',' << latencies_ms_.size() << ',' << control_failed_ << '\n';
+        file.close();
+        if (!file) throw std::runtime_error("Failed writing CSV: " + cfg_.csv);
+        std::cerr << "RESULT offered=" << offered_ << " sent=" << sent_ << " ack_ok=" << ack_ok_
+                  << " rejected=" << ack_rejected_ << " unanswered=" << unanswered
+                  << " missed_schedule=" << missed_schedule_ << " p95_ms=";
+        if (latencies_ms_.empty()) std::cerr << "N/A"; else std::cerr << percentile(latencies_ms_, .95);
+        std::cerr << '\n';
     }
 };
 
