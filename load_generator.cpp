@@ -1,5 +1,5 @@
 /*
- * CS3339 Fall 2026 — STUDENT STARTER (INTENTIONALLY HALF-WRITTEN)
+ * CS3339 Fall 2026 — STUDENT STARTER 
  * ============================================================================
  * PURPOSE
  *   Generate simulated multiplayer traffic to benchmark the companion
