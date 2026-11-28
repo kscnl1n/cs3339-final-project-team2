@@ -9,8 +9,17 @@ import matplotlib.pyplot as plt
 
 
 
+data = pd.read_csv("client.csv")
+
+
+#for multiple csv reads with different file names for each run
+#data1 = pd.read_csv("client1.csv")
+#data2 = pd.read_csv("client2.csv")
+#data3 = pd.read_csv("client3.csv")
+#data4 = pd.read_csv("client4.csv")
 
 data = pd.read_csv("client.csv")
+#data = pd.concat([data1, data2, data3, data4])
 
 
 
@@ -227,4 +236,7 @@ plt.close()
 
 
 #for reference: results saved in summary_results.csv and graphs are put in the graphs folder
+#GRAPHS REWRITE THEMSELVES BE AWARE AND MAKE A COPY EVERY RUN
+#run by py -3.15 analyze_results.py 
+#you need python, pandas, and matplotlib for this run
 print("analysis done")
