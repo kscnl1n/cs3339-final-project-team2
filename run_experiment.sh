@@ -142,8 +142,39 @@ for workers in $WORKERS; do
             stop_server
             status='ok'
             if (( rc != 0 )) || [[ ! -s "$folder/server.csv" || ! -s "$folder/client.csv" ]] || \
-               ! awk -F, 'NR==2 {good=($20==1 && $11==0 && $12==0 && $7>0)} END {exit !(NR==2 && good)}' "$folder/client.csv" || \
-               ! awk -F, 'NR==2 {good=($2>0 && $3>0 && $4>0)} END {exit !(NR==2 && good)}' "$folder/server.csv"; then
+            if (( rc != 0 )) || \
+               [[ ! -s "$folder/server.csv" || ! -s "$folder/client.csv" ]] || \
+               ! awk -F, '
+                   NR == 1 {
+                       for (i = 1; i <= NF; i++)
+                           col[$i] = i
+            
+                       if (!("control_done" in col) ||
+                           !("control_failed" in col) ||
+                           !("unanswered" in col) ||
+                           !("protocol_errors" in col) ||
+                           !("socket_failures" in col) ||
+                           !("ack_ok" in col))
+                           exit 1
+                   }
+            
+                   NR == 2 {
+                       good = (
+                           $(col["control_done"]) == 1 &&
+                           $(col["control_failed"]) == 0 &&
+                           $(col["unanswered"]) == 0 &&
+                           $(col["protocol_errors"]) == 0 &&
+                           $(col["socket_failures"]) == 0 &&
+                           $(col["ack_ok"]) > 0
+                       )
+                   }
+            
+                   END { exit !(NR == 2 && good) }
+               ' "$folder/client.csv" || \
+               ! awk -F, '
+                   NR == 2 {good=($2>0 && $3>0 && $4>0)}
+                   END {exit !(NR==2 && good)}
+               ' "$folder/server.csv"; then
                 status='failed'
                 failures=$((failures + 1))
                 echo "FAILED (exit=$rc). Check $folder/client.log and server.log" >&2
