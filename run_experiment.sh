@@ -7,7 +7,10 @@ cd "$ROOT"
 
 # Override any parameter by prefixing the command with KEY=value.
 WORKERS="${WORKERS:-1 2 4 8 16 32}"
-PLAYERS="${PLAYERS:-10 100 500 1000}"
+
+# Test player populations from 500 to 10000 in increments of 500.
+PLAYERS="${PLAYERS:-$(seq -s ' ' 500 500 10000)}"
+
 REPEATS="${REPEATS:-1}"
 RATE="${RATE:-60}"
 WARMUP="${WARMUP:-5}"
@@ -21,16 +24,29 @@ PORT="${PORT:-9000}"
 CONTROL_PORT="${CONTROL_PORT:-$((PORT + 1))}"
 RESULTS_ROOT="${RESULTS_ROOT:-$ROOT/results}"
 
-for exe in g++ timeout awk; do
-    command -v "$exe" >/dev/null || { echo "Missing required tool: $exe" >&2; exit 1; }
+for exe in g++ timeout awk seq; do
+    command -v "$exe" >/dev/null || {
+        echo "Missing required tool: $exe" >&2
+        exit 1
+    }
 done
 
 for file in game_server.cpp load_generator.cpp; do
-    [[ -f "$ROOT/$file" ]] || { echo "Missing source file: $ROOT/$file" >&2; exit 1; }
+    [[ -f "$ROOT/$file" ]] || {
+        echo "Missing source file: $ROOT/$file" >&2
+        exit 1
+    }
 done
 
-[[ "$REPEATS" =~ ^[1-9][0-9]*$ ]] || { echo 'REPEATS must be a positive integer.' >&2; exit 1; }
-[[ "$PORT" =~ ^[0-9]+$ && "$CONTROL_PORT" =~ ^[0-9]+$ ]] || { echo 'Invalid port number.' >&2; exit 1; }
+[[ "$REPEATS" =~ ^[1-9][0-9]*$ ]] || {
+    echo 'REPEATS must be a positive integer.' >&2
+    exit 1
+}
+
+[[ "$PORT" =~ ^[0-9]+$ && "$CONTROL_PORT" =~ ^[0-9]+$ ]] || {
+    echo 'Invalid port number.' >&2
+    exit 1
+}
 
 # Each process needs roughly one socket descriptor per player, plus overhead.
 ulimit -n 65535 2>/dev/null || true
@@ -38,7 +54,10 @@ ulimit -n 65535 2>/dev/null || true
 max_players=0
 
 for p in $PLAYERS; do
-    [[ "$p" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid player count: $p" >&2; exit 1; }
+    [[ "$p" =~ ^[1-9][0-9]*$ ]] || {
+        echo "Invalid player count: $p" >&2
+        exit 1
+    }
 
     if (( p > max_players )); then
         max_players="$p"
@@ -50,7 +69,7 @@ needed_fds=$((max_players * 2 + 128))
 
 if [[ "$open_limit" != 'unlimited' ]] && (( open_limit < needed_fds )); then
     echo "ERROR: per-process file descriptor limit is $open_limit; need roughly $needed_fds." >&2
-    echo 'Try: ulimit -n 8192 (or ask your administrator to raise the limit).' >&2
+    echo "Try: ulimit -n $needed_fds (or ask your administrator to raise the limit)." >&2
     exit 1
 fi
 
